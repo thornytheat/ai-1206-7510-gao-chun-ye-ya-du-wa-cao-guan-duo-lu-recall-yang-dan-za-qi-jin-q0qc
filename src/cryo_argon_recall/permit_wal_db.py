@@ -41,6 +41,9 @@ def compute_policy_config_hash(payload: dict[str, Any]) -> str:
             for k, v in sorted((payload.get("channel_weights") or {}).items())
         },
         "temperature": round(float(payload.get("temperature", 1.0)), 8),
+        "per_tank_evap_cap": round(float(payload.get("per_tank_evap_cap", 5.0)), 8),
+        "shift_evap_budget": round(float(payload.get("shift_evap_budget", 10.0)), 8),
+        "exposure_threshold": round(float(payload.get("exposure_threshold", 0.3)), 8),
     }
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

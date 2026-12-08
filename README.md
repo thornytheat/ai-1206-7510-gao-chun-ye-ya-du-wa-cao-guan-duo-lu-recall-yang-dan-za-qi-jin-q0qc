@@ -14,7 +14,7 @@
 ├── configs/                  # 初始杂气/年检策略配置与液氩杜瓦槽罐台账种子
 ├── docs/                     # 工程设计文档 (DESIGN.md) 与数学/契约规格 (SPEC.md)
 ├── sample_data/              # 含脏请求、异常槽罐与评测分片的离线验证数据
-├── src/cryo_argon_recall/    # 核心包（8 个独立领域子包 + WAL 持久层 + 编排/CLI/HTTP 服务）
+├── src/cryo_argon_recall/    # 核心包（9 个独立领域子包 + WAL 持久层 + 编排/CLI/HTTP 服务）
 └── tests/                    # unittest 单元测试与端到端集成测试
 ```
 
@@ -50,6 +50,21 @@ PYTHONPATH=src python3 -m cryo_argon_recall.cli eval --k 5
 
 ```bash
 PYTHONPATH=src python3 -m cryo_argon_recall.server --host 0.0.0.0 --port 8000
+```
+
+### 精排入口：本班可发运槽罐清单
+
+`POST /api/manifest/build` 面向炉区输出本班唯一一份带校准概率的槽罐排序清单。低曝光罐由 IPS 倾向补偿捞回，但单罐蒸发上限与本班蒸发总预算是硬门禁，补偿不能把超界罐顶进清单；概率只在当前清单入选罐上 Softmax 归一化，规则版本（最小倾向/原始分/历史槽位等）一变，旧排位与旧概率立即作废。
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/manifest/build \
+  -H 'Content-Type: application/json' \
+  -d '{"shift_id": "SHIFT-20261208-A", "shift_days": 1.0, "tanks": [
+    {"tank_id": "DEWAR-AR-101", "exposure_propensity": 0.28, "historical_slot": 4,
+     "historical_ctr": 0.86, "evaporation_loss": 0.225, "volume_m3": 12.5,
+     "boiloff_rate_pct_day": 0.18, "o2_ppm": 0.22, "n2_ppm": 0.65, "h2o_ppm": 0.30,
+     "pressure_mpa": 1.65, "jacket_vacuum_pa": 0.08, "route_distance_km": 1.2}
+  ]}'
 ```
 
 或通过 Docker Compose 启动（容器内 8000 映射宿主机 20010）：

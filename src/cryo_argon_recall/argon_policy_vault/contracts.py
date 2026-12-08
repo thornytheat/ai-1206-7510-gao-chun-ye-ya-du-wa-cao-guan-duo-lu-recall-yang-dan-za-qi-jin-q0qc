@@ -29,6 +29,9 @@ class PolicySnapshot:
     min_propensity: float
     rrf_k: int
     temperature: float
+    per_tank_evap_cap: float
+    shift_evap_budget: float
+    exposure_threshold: float
     channel_weights: dict[str, float]
     updated_by: str
     updated_at_utc: str
@@ -47,6 +50,9 @@ class PolicySnapshot:
             "min_propensity": self.min_propensity,
             "rrf_k": self.rrf_k,
             "temperature": self.temperature,
+            "per_tank_evap_cap": self.per_tank_evap_cap,
+            "shift_evap_budget": self.shift_evap_budget,
+            "exposure_threshold": self.exposure_threshold,
             "channel_weights": dict(self.channel_weights),
             "updated_by": self.updated_by,
             "updated_at_utc": self.updated_at_utc,
@@ -68,6 +74,9 @@ class PolicyPublishRequest:
     min_propensity: float | None = None
     rrf_k: int | None = None
     temperature: float | None = None
+    per_tank_evap_cap: float | None = None
+    shift_evap_budget: float | None = None
+    exposure_threshold: float | None = None
     channel_weights: dict[str, float] | None = None
     updated_by: str = "operator"
 

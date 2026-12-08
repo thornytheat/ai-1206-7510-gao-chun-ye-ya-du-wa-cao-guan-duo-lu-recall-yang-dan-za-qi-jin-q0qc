@@ -46,7 +46,17 @@ $$\text{RRF}(t) = \sum_{c=1}^{3} \frac{w_c}{k_{\text{rrf}} + r_c(t)}, \quad k_{\
 3. 按 $(r_b \text{ 降序}, w_b \text{ 降序}, \text{bay\_id 升序})$ 将 $R$ 个单位逐一补齐，保证：
    $$\sum_b a_b = Q$$
 
-### 2.4 离线评测指标与空集语义 (`argon_eval_suite`)
+### 2.4 班次级可发运槽罐清单精排 (`shift_manifest_ranker`)
+
+面向炉区的精排入口为每个班次输出**唯一一份**可发运槽罐排序清单（manifest），其概率仅对该版清单有效。
+
+- **硬蒸发门禁优先于倾向补偿**：候选槽罐先过单罐蒸发上限 $c_{\text{evap}}$（`per_tank_evap_cap`），再按 IPS/SNIPS 补偿后的分值降序贪心纳入，并受本班蒸发总预算 $B_{\text{evap}}$（`shift_evap_budget`）约束。任一蒸发校验失败即记入原因码（`EVAPORATION_PER_TANK_CAP_EXCEEDED` / `EVAPORATION_SHIFT_BUDGET_FULL`），倾向补偿**不得**把超界罐顶进清单；正常蒸发的低曝光罐（`exposure_propensity <= exposure_threshold`）仍须保留。
+- **IPS 倾向补偿**：$w_i = 1/\max(p_i, p_{\min})$，经 SNIPS 归一化后以 `raw_score + historical_ctr * (w_snips - 1)` 形成补偿分，低曝光罐可被救回排序前列（`promoted_by_compensation` 标注）。
+- **清单内概率校准**：仅对最终入选罐在当前规则版本下做平移 Softmax，$\sum_i \text{calibrated\_prob}_i = 1$；候选集合一变，旧概率立即作废并重算。
+- **规则版本与失效语义**：`rule_version` 由 `config_hash`、最小倾向、温度、两类蒸发上限与低曝光阈值的规范化哈希确定；原始分值或历史槽位变化通过输入指纹（SHA-256）识别。任一变化都使旧排位与旧概率失效，`manifest_generation` 单调递增；切版期间允许显式钉住旧 `ManifestRuleVersion`，整单只用一版规则。
+- **并发与内存不变式**：同 `shift_id` + 同输入指纹的并发请求经单飞（singleflight）合并为一次计算，返回逐字段一致的清单；响应缓存为有界 LRU（默认 256 条），连续重放不同批次时峰值内存为 $O(\text{cache\_max\_entries})$，不随请求数线性增长。
+
+### 2.5 离线评测指标与空集语义 (`argon_eval_suite`)
 
 - `EMPTY_RELEVANT_SET`：标准相关集合为空时不计入可命中分母，单独计入 `empty_relevant_count`，返回安全状态码 `EMPTY_RELEVANT_SET`。
 - `EMPTY_PREDICTIONS`：预测列表为空时 MRR=0.0、NDCG@k=0.0、Recall@k=0.0，计入 `empty_predictions_count`。
@@ -63,5 +73,7 @@ $$\text{RRF}(t) = \sum_{c=1}^{3} \frac{w_c}{k_{\text{rrf}} + r_c(t)}, \quad k_{\
 | `IMPURITY_H2O_EXCEEDED` | `impurity_permit_gate` | 水分含量 ppm 超出当前激活策略上限 |
 | `VACUUM_JACKET_DEGRADED` | `impurity_permit_gate` | 真空绝热夹层压力超出策略允许上限 |
 | `STALE_VERSION_CONFLICT` | `argon_policy_vault` | 发布/回滚携带的 `expected_version` 与库内当前版本号不一致 |
+| `EVAPORATION_PER_TANK_CAP_EXCEEDED` | `shift_manifest_ranker` | 单罐本班蒸发损耗超出 `per_tank_evap_cap`，倾向补偿不可覆盖此硬门禁 |
+| `EVAPORATION_SHIFT_BUDGET_FULL` | `shift_manifest_ranker` | 纳入该罐会突破本班蒸发总预算 `shift_evap_budget` |
 | `LEDGER_HASH_MISMATCH` | `cryo_audit_ledger` | 台账链式 SHA-256 校验失败 |
 | `STORAGE_MEMORY_FALLBACK` | `permit_wal_db` | SQLite 路径不可写或被阻断时自动回退内存模式 |

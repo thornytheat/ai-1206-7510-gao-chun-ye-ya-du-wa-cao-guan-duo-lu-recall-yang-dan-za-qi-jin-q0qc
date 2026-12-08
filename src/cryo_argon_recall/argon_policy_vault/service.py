@@ -28,6 +28,9 @@ DEFAULT_SEED_POLICY: dict[str, Any] = {
     "rrf_k": 60,
     "channel_weights": {"purity": 0.45, "route": 0.30, "boiloff": 0.25},
     "temperature": 1.0,
+    "per_tank_evap_cap": 5.0,
+    "shift_evap_budget": 10.0,
+    "exposure_threshold": 0.3,
     "updated_by": "plant-safety-board",
     "updated_at_utc": "2026-12-01T00:00:00Z",
 }
@@ -84,6 +87,9 @@ class ArgonPolicyVaultService:
             min_propensity=float(raw.get("min_propensity", 0.15)),
             rrf_k=int(raw.get("rrf_k", 60)),
             temperature=float(raw.get("temperature", 1.0)),
+            per_tank_evap_cap=float(raw.get("per_tank_evap_cap", 5.0)),
+            shift_evap_budget=float(raw.get("shift_evap_budget", 10.0)),
+            exposure_threshold=float(raw.get("exposure_threshold", 0.3)),
             channel_weights={str(k): float(v) for k, v in (raw.get("channel_weights") or {}).items()},
             updated_by=str(raw.get("updated_by", "system")),
             updated_at_utc=str(raw.get("updated_at_utc", "")),
@@ -133,6 +139,16 @@ class ArgonPolicyVaultService:
             if req.temperature <= 0:
                 raise PolicyVaultError("INVALID_TEMPERATURE", "temperature must be positive")
             updates["temperature"] = float(req.temperature)
+        for evap_field in ("per_tank_evap_cap", "shift_evap_budget"):
+            val = getattr(req, evap_field)
+            if val is not None:
+                if val < 0:
+                    raise PolicyVaultError("INVALID_EVAPORATION_LIMIT", f"{evap_field} must be >= 0")
+                updates[evap_field] = float(val)
+        if req.exposure_threshold is not None:
+            if not (0.0 < req.exposure_threshold <= 1.0):
+                raise PolicyVaultError("INVALID_EXPOSURE_THRESHOLD", "exposure_threshold must be in (0, 1]")
+            updates["exposure_threshold"] = float(req.exposure_threshold)
         if req.channel_weights is not None:
             if not req.channel_weights or any(v < 0 for v in req.channel_weights.values()):
                 raise PolicyVaultError("INVALID_CHANNEL_WEIGHTS", "channel_weights must be non-empty and >= 0")

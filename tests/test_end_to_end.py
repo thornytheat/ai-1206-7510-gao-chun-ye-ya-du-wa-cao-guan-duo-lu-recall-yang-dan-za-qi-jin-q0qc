@@ -164,6 +164,75 @@ class TestEndToEnd(unittest.TestCase):
                 orch.close()
                 thread.join(timeout=2)
 
+    def test_manifest_endpoint_hard_gates_idempotency_and_version_voiding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            orch = CryoArgonOrchestrator(db_path=Path(tmp_dir) / "manifest.sqlite")
+            server = CryoArgonHttpServer(("127.0.0.1", 0), orchestrator=orch, export_dir=Path(tmp_dir) / "exports")
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                tanks = [
+                    {"tank_id": "T-OK-1", "raw_score_field": 1.0, "historical_ctr": 0.7,
+                     "exposure_propensity": 0.9, "historical_slot": 1, "evaporation_loss": 1.0,
+                     "o2_ppm": 0.1, "n2_ppm": 0.1, "h2o_ppm": 0.1, "pressure_mpa": 1.6,
+                     "jacket_vacuum_pa": 0.1, "volume_m3": 10.0, "boiloff_rate_pct_day": 0.2,
+                     "route_distance_km": 1.0},
+                    {"tank_id": "T-LOW", "raw_score_field": 0.9, "historical_ctr": 0.8,
+                     "exposure_propensity": 0.18, "historical_slot": 7, "evaporation_loss": 1.5,
+                     "o2_ppm": 0.1, "n2_ppm": 0.1, "h2o_ppm": 0.1, "pressure_mpa": 1.6,
+                     "jacket_vacuum_pa": 0.1, "volume_m3": 10.0, "boiloff_rate_pct_day": 0.2,
+                     "route_distance_km": 1.0},
+                    {"tank_id": "T-EVAP-BAD", "raw_score_field": 0.2, "historical_ctr": 0.8,
+                     "exposure_propensity": 0.05, "historical_slot": 9, "evaporation_loss": 9.0,
+                     "o2_ppm": 0.1, "n2_ppm": 0.1, "h2o_ppm": 0.1, "pressure_mpa": 1.6,
+                     "jacket_vacuum_pa": 0.1, "volume_m3": 10.0, "boiloff_rate_pct_day": 0.2,
+                     "route_distance_km": 1.0},
+                ]
+                pub = orch.publish_policy(
+                    expected_version=1, per_tank_evap_cap=5.0, shift_evap_budget=3.0
+                )
+                self.assertIn("shift_manifest_ranker", pub["invalidated_targets"])
+
+                def call_manifest() -> dict:
+                    req = urllib.request.Request(
+                        f"{base}/api/manifest/build",
+                        data=json.dumps({"shift_id": "SHIFT-E2E-1", "tanks": tanks}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        return json.loads(resp.read().decode("utf-8"))
+
+                body1 = call_manifest()
+                body2 = call_manifest()  # concurrent-safe idempotent replay
+                m1, m2 = body1["manifest"], body2["manifest"]
+                self.assertEqual(m1["entries"], m2["entries"])
+                self.assertTrue(m2["cache_hit"])
+                ids = [e["tank_id"] for e in m1["entries"]]
+                self.assertNotIn("T-EVAP-BAD", ids)  # hard per-tank cap, no compensation override
+                self.assertIn("T-LOW", ids)          # normal-evaporation low-exposure tank still enters
+                self.assertAlmostEqual(m1["probability_mass"], 1.0, places=9)
+                self.assertLessEqual(m1["total_evaporation_loss"], 3.0)
+                bad = next(x for x in m1["exclusions"] if x["tank_id"] == "T-EVAP-BAD")
+                self.assertEqual(bad["reason_code"], "EVAPORATION_PER_TANK_CAP_EXCEEDED")
+
+                # Rule rotation voids cached ranks/probabilities.
+                rule_before = m1["rule_version"]["rule_version"]
+                orch.publish_policy(expected_version=2, min_propensity=0.40)
+                body3 = call_manifest()
+                m3 = body3["manifest"]
+                self.assertNotEqual(m3["rule_version"]["rule_version"], rule_before)
+                self.assertFalse(m3["cache_hit"])
+                self.assertGreater(m3["manifest_generation"], m1["manifest_generation"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                orch.close()
+                thread.join(timeout=2)
+
     def test_sample_dirty_files_load_and_evaluate(self) -> None:
         root = default_repo_root()
         dirty_reqs = json.loads((root / "sample_data" / "dirty_argon_requests.json").read_text(encoding="utf-8-sig"))

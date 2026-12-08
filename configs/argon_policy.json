@@ -15,6 +15,9 @@
     "boiloff": 0.25
   },
   "temperature": 1.0,
+  "per_tank_evap_cap": 5.0,
+  "shift_evap_budget": 10.0,
+  "exposure_threshold": 0.3,
   "updated_by": "plant-safety-board",
   "updated_at_utc": "2026-12-01T00:00:00Z"
 }

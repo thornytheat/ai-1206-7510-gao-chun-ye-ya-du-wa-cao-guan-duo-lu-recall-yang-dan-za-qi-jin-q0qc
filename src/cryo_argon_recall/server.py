@@ -29,6 +29,7 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/recall/fuse", "summary": "Three-channel Dewar recall with Z-Score + RRF fusion"},
     {"method": "POST", "path": "/api/gate/check", "summary": "UTC half-open inspection and impurity ppm gating"},
     {"method": "POST", "path": "/api/ranker/score", "summary": "IPS propensity debiasing and batch-invariant scoring"},
+    {"method": "POST", "path": "/api/manifest/build", "summary": "Fine-ranking shift shippable tank manifest with calibrated probabilities and hard evaporation gates"},
     {"method": "POST", "path": "/api/alloc/assign", "summary": "Hamilton largest-remainder puller bay quota allocation"},
     {"method": "GET", "path": "/api/policy/active", "summary": "Fetch active policy version and config_hash"},
     {"method": "GET", "path": "/api/policy/revisions", "summary": "List historical policy revisions"},
@@ -152,6 +153,8 @@ class CryoArgonRequestHandler(BaseHTTPRequestHandler):
                 self._handle_gate(body)
             elif path == "/api/ranker/score":
                 self._handle_ranker(body)
+            elif path == "/api/manifest/build":
+                self._handle_manifest(body)
             elif path == "/api/alloc/assign":
                 self._handle_alloc(body)
             elif path == "/api/policy/publish":
@@ -273,6 +276,25 @@ class CryoArgonRequestHandler(BaseHTTPRequestHandler):
         )
         self._send_json(HTTPStatus.OK, {"ranking": diag.to_dict()})
 
+    def _handle_manifest(self, body: dict[str, Any]) -> None:
+        shift_id = body.get("shift_id")
+        if not shift_id or not isinstance(shift_id, str):
+            raise ApiBadRequestError("MISSING_SHIFT_ID", "field 'shift_id' is required")
+        raw_tanks = body.get("tanks") if body.get("tanks") is not None else self._orch.seed_tanks
+        if not isinstance(raw_tanks, list):
+            raise ApiBadRequestError("INVALID_TANKS", "'tanks' must be a list")
+        approved = body.get("approved_ids")
+        if approved is not None and not isinstance(approved, list):
+            raise ApiBadRequestError("INVALID_APPROVED_IDS", "'approved_ids' must be a list")
+        shift_days = float(body.get("shift_days", 1.0))
+        res = self._orch.build_shift_manifest(
+            shift_id=shift_id,
+            tanks_override=raw_tanks,
+            approved_ids=[str(x) for x in approved] if approved is not None else None,
+            shift_days=shift_days,
+        )
+        self._send_json(HTTPStatus.OK, res)
+
     def _handle_alloc(self, body: dict[str, Any]) -> None:
         if "total_slots" not in body or "total_volume_m3" not in body:
             raise ApiBadRequestError("MISSING_ALLOC_FIELDS", "'total_slots' and 'total_volume_m3' are required")
@@ -301,6 +323,9 @@ class CryoArgonRequestHandler(BaseHTTPRequestHandler):
             min_propensity=body.get("min_propensity"),
             rrf_k=body.get("rrf_k"),
             temperature=body.get("temperature"),
+            per_tank_evap_cap=body.get("per_tank_evap_cap"),
+            shift_evap_budget=body.get("shift_evap_budget"),
+            exposure_threshold=body.get("exposure_threshold"),
             channel_weights=body.get("channel_weights"),
             updated_by=str(body.get("updated_by", "http-operator")),
         )

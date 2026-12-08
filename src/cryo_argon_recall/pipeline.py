@@ -30,6 +30,7 @@ from .impurity_permit_gate import (
     TankComplianceInput,
 )
 from .permit_wal_db import PermitWalDb
+from .shift_manifest_ranker import ManifestTankInput, ShiftManifestRankerService
 from .tank_quota_alloc import BayDemandSpec, TankQuotaAllocService
 from .vapor_ips_ranker import RankCandidateInput, VaporIpsRankerService
 
@@ -74,6 +75,14 @@ class CryoArgonOrchestrator:
             active_config_hash=active.config_hash,
             min_propensity=active.min_propensity,
         )
+        self.manifest_ranker = ShiftManifestRankerService(
+            active_config_hash=active.config_hash,
+            min_propensity=active.min_propensity,
+            temperature=active.temperature,
+            per_tank_evap_cap=active.per_tank_evap_cap,
+            shift_evap_budget=active.shift_evap_budget,
+            exposure_threshold=active.exposure_threshold,
+        )
         self.allocator = TankQuotaAllocService()
         self.ledger = CryoAuditLedgerService(db=self.db, active_config_hash=active.config_hash)
         self.evaluator = ArgonEvalSuiteService()
@@ -81,6 +90,7 @@ class CryoArgonOrchestrator:
         # Register cache invalidation targets for config_hash updates
         self.vault.register_subscriber("impurity_permit_gate", self.gate)
         self.vault.register_subscriber("vapor_ips_ranker", self.ranker)
+        self.vault.register_subscriber("shift_manifest_ranker", self.manifest_ranker)
         self.vault.register_subscriber("cryo_audit_ledger", self.ledger)
 
         self.seed_path = resolved_seed
@@ -306,7 +316,9 @@ class CryoArgonOrchestrator:
         **kwargs: Any,
     ) -> dict[str, Any]:
         req = PolicyPublishRequest(expected_version=expected_version, updated_by=updated_by, **kwargs)
-        return self.vault.publish(req).to_dict()
+        result = self.vault.publish(req).to_dict()
+        self._sync_manifest_rule()
+        return result
 
     def rollback_policy(
         self,
@@ -319,7 +331,83 @@ class CryoArgonOrchestrator:
             target_version=target_version,
             updated_by=updated_by,
         )
-        return self.vault.rollback(req).to_dict()
+        result = self.vault.rollback(req).to_dict()
+        self._sync_manifest_rule()
+        return result
+
+    def _sync_manifest_rule(self) -> None:
+        """Pin the fine-ranking manifest entry to the currently active policy revision."""
+        policy = self.vault.get_active_policy()
+        self.manifest_ranker.set_rule(
+            config_hash=policy.config_hash,
+            min_propensity=policy.min_propensity,
+            temperature=policy.temperature,
+            per_tank_evap_cap=policy.per_tank_evap_cap,
+            shift_evap_budget=policy.shift_evap_budget,
+            exposure_threshold=policy.exposure_threshold,
+        )
+
+    def build_shift_manifest(
+        self,
+        shift_id: str,
+        tanks_override: list[dict[str, Any]] | None = None,
+        approved_ids: list[str] | tuple[str, ...] | None = None,
+        shift_days: float = 1.0,
+    ) -> dict[str, Any]:
+        """Fine-ranking entry: produce the shift's shippable tank manifest with calibrated probs.
+
+        The manifest rule version is pinned to the active policy for the whole
+        order; propensity compensation rescues underexposed tanks while the
+        per-tank cap and shift evaporation budget remain hard gates.
+        """
+        policy = self.vault.get_active_policy()
+        self._sync_manifest_rule()
+        raw_tanks = tanks_override if tanks_override is not None else self.seed_tanks
+        allowed = set(approved_ids) if approved_ids is not None else None
+
+        inputs: list[ManifestTankInput] = []
+        fused_by_id: dict[str, float] = {}
+        if raw_tanks:
+            candidates = [self.to_tank_candidate(t) for t in raw_tanks]
+            neutral_profile = RecallQueryProfile(
+                target_bay="CZ-Bay-A",
+                required_grade="",
+                max_o2_ppm=float("inf"),
+                max_n2_ppm=float("inf"),
+                max_h2o_ppm=float("inf"),
+                target_pressure_mpa=0.0,
+                min_volume_m3=0.0,
+            )
+            weights = RecallChannelWeights(
+                purity=policy.channel_weights.get("purity", 0.45),
+                route=policy.channel_weights.get("route", 0.30),
+                boiloff=policy.channel_weights.get("boiloff", 0.25),
+                rrf_k=policy.rrf_k,
+            )
+            recall_res = self.recaller.recall(candidates, neutral_profile)
+            fused_by_id = {item.tank_id: item.fused_score for item in recall_res.ranked_tanks}
+
+        for raw in raw_tanks:
+            tank_id = str(raw["tank_id"])
+            if allowed is not None and tank_id not in allowed:
+                continue
+            inputs.append(
+                ManifestTankInput(
+                    tank_id=tank_id,
+                    raw_score=float(fused_by_id.get(tank_id, raw.get("fused_recall_score", 0.0))),
+                    historical_ctr=float(raw.get("historical_ctr", 0.5)),
+                    exposure_propensity=float(raw.get("exposure_propensity", 0.5)),
+                    historical_slot=int(raw.get("historical_slot", 1)),
+                    evaporation_loss=(
+                        float(raw["evaporation_loss"]) if raw.get("evaporation_loss") is not None else None
+                    ),
+                    volume_m3=float(raw.get("volume_m3", 0.0)),
+                    boiloff_rate_pct_day=float(raw.get("boiloff_rate_pct_day", 0.0)),
+                )
+            )
+
+        manifest = self.manifest_ranker.build_manifest(shift_id, inputs, shift_days=shift_days)
+        return {"active_policy_version": policy.version_seq, "manifest": manifest.to_dict()}
 
     def evaluate_cases(self, cases_payload: list[dict[str, Any]], k: int = 5) -> dict[str, Any]:
         cases = [

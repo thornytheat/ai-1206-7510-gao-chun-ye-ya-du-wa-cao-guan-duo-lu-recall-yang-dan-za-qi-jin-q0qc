@@ -14,6 +14,7 @@
 | `cryo_tank_recall` | 纯度真空夹层、路径运距容积、历史日蒸发率三路召回与 Z-Score+RRF 融合 | `POST /api/recall/fuse` | `src/cryo_argon_recall/cryo_tank_recall/service.py` | `tests/test_cryo_tank_recall.py` |
 | `impurity_permit_gate` | 压力容器年检 UTC 半开区间 `[start, end)` 校验、重叠检测与杂气超标拦截 | `POST /api/gate/check` | `src/cryo_argon_recall/impurity_permit_gate/service.py` | `tests/test_impurity_permit_gate.py` |
 | `vapor_ips_ranker` | IPS 曝光倾向去偏、平移 LogSumExp/Softmax 与批不变性评分 | `POST /api/ranker/score` | `src/cryo_argon_recall/vapor_ips_ranker/service.py` | `tests/test_vapor_ips_ranker.py` |
+| `shift_manifest_ranker` | 班次级可发运清单精排：硬蒸发门禁、IPS 倾向补偿、清单内概率校准、版本失效与有界缓存 | `POST /api/manifest/build` | `src/cryo_argon_recall/shift_manifest_ranker/service.py` | `tests/test_shift_manifest_ranker.py` |
 | `tank_quota_alloc` | 拉晶炉区槽位与液氩供气量最大余额法（Hamilton）分配 | `POST /api/alloc/assign` | `src/cryo_argon_recall/tank_quota_alloc/service.py` | `tests/test_tank_quota_alloc.py` |
 | `argon_policy_vault` | SQLite WAL 乐观版本锁策略发布/回滚、`config_hash` 计算与失效广播 | `POST /api/policy/publish` / `CLI policy` | `src/cryo_argon_recall/argon_policy_vault/service.py` | `tests/test_argon_policy_vault.py` |
 | `cryo_audit_ledger` | SHA-256 哈希链供氩/禁发台账、篡改核验与原子文件导出 | `GET /api/ledger/entries` / `POST /api/ledger/export` | `src/cryo_argon_recall/cryo_audit_ledger/service.py` | `tests/test_cryo_audit_ledger.py` |
@@ -30,11 +31,14 @@
 | 拉晶炉区配额舍入尾差 | 比例分配后各自四舍五入导致总槽位/总液量不守恒 | 使用 `Decimal` 精确配额计算与最大余额法分配余数，强制校验分配和守恒 | `src/cryo_argon_recall/tank_quota_alloc/service.py` | `tests/test_tank_quota_alloc.py::TestTankQuotaAlloc::test_hamilton_exact_conservation` |
 | 并发换版与下游陈旧缓存复用 | 陈旧请求覆盖新策略，或规则更新后下游门禁/排序/台账仍返回旧结果 | `BEGIN IMMEDIATE` 校验 `expected_version` 单调递增，更新 `config_hash` 后向三模块广播失效 | `src/cryo_argon_recall/argon_policy_vault/service.py` | `tests/test_argon_policy_vault.py::TestArgonPolicyVault::test_stale_version_rejected_and_cache_invalidated` |
 | 离线评测空相关集与全负分桶 | 无相关槽罐、空预测列表或全负例切片引发除零中断或指标失真 | 分离 `EMPTY_RELEVANT_SET`、`EMPTY_PREDICTIONS`、`ALL_NEGATIVE_BUCKET` 计数与安全均值 | `src/cryo_argon_recall/argon_eval_suite/service.py` | `tests/test_argon_eval_suite.py::TestArgonEvalSuite::test_empty_and_all_negative_buckets` |
+| 倾向补偿把高蒸发罐顶进清单 | 低曝光强补偿使超蒸发上限/超班预算的罐被误发运 | 蒸发单罐上限与班级预算为硬门禁，先于补偿排序与贪心纳入；超界罐只进 `exclusions`，补偿分再高也不可覆盖 | `src/cryo_argon_recall/shift_manifest_ranker/service.py` | `tests/test_shift_manifest_ranker.py::TestShiftManifestRanker::test_per_tank_evaporation_cap_is_hard_even_with_compensation` |
+| 规则/输入变更后旧排位与旧概率被复用 | 最小倾向、原始分或历史槽位变化后下游仍读到陈旧清单 | `rule_version` 规范化哈希 + 输入 SHA-256 指纹双键，换版即清空缓存并递增 `manifest_generation`；概率仅在当前清单入选集合上 Softmax 归一化 | `src/cryo_argon_recall/shift_manifest_ranker/service.py` | `tests/test_shift_manifest_ranker.py::TestShiftManifestRanker::test_rule_change_voids_cached_ranks_and_probabilities` |
+| 同批并发重放结果漂移、长时重放内存线性膨胀 | 并发重复请求各自计算产生浮点/顺序差异，无界缓存随请求数增长 | 单飞锁合并同指纹并发计算，有界 LRU（默认 256 条）淘汰最旧清单，峰值内存恒定 | `src/cryo_argon_recall/shift_manifest_ranker/service.py` | `tests/test_shift_manifest_ranker.py::TestShiftManifestRanker::test_concurrent_identical_requests_return_identical_manifest` |
 
 ## 4. 核心一致性与工程不变式
 
-- **依赖方向一致性**：8 个核心子包相互独立，仅经由公开 `contracts.py` / `service.py` 被顶层 `pipeline.py` 串联调度，无环依赖、无私有文件穿透。
-- **版本单调与缓存联动**：SQLite WAL 下策略版本 `version_seq` 严格单调递增，任意发布或回滚变更均重算 SHA-256 `config_hash` 并同步清理 `impurity_permit_gate`、`vapor_ips_ranker` 与 `cryo_audit_ledger` 缓存槽位。
+- **依赖方向一致性**：9 个核心子包相互独立，仅经由公开 `contracts.py` / `service.py` 被顶层 `pipeline.py` 串联调度，无环依赖、无私有文件穿透。
+- **版本单调与缓存联动**：SQLite WAL 下策略版本 `version_seq` 严格单调递增，任意发布或回滚变更均重算 SHA-256 `config_hash` 并同步清理 `impurity_permit_gate`、`vapor_ips_ranker`、`shift_manifest_ranker` 与 `cryo_audit_ledger` 缓存槽位。
 - **配额守恒与账链不可篡改**：拉晶炉区槽罐与体积配额严格满足 `sum(allocated) == total_supply`；哈希链台账每条记录均满足 `prev_hash[i] == entry_hash[i-1]`，导出采用临时文件写入 + `fsync` + `os.replace`。
 - **只读与异常路径兜底**：当持久化 SQLite 路径位于不可写父节点或普通文件阻断路径时，存储层自动退化为内存模式并附带明确 `storage_mode="memory_fallback"` 与原因说明。
 
